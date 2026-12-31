@@ -1,0 +1,77 @@
+name: CogniFlow publisher verification (test authority)
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '4,19,34,49 * * * *'
+permissions: {}
+concurrency:
+  group: release-test-publisher
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository_id == '1519475274' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      request: ${{ steps.validate.outputs.data }}
+    steps:
+      - name: Fetch only the exact reviewed workflow revision
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch -q --no-tags --depth=1 "https://github.com/GeRe87/cf-release-publisher.git" "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Prepare pinned public verifiers
+        run: |
+          set -euo pipefail
+          py=$(find /opt/hostedtoolcache/Python -path '*/3.13.*/x64/bin/python3.13' | sort -V | tail -1)
+          test -x "$py"
+          "$py" -I -m venv "$RUNNER_TEMP/verify"
+          "$RUNNER_TEMP/verify/bin/python" -I -m pip --isolated install --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes --no-deps -r test-requirements.txt
+      - id: validate
+        name: Validate the approved release and current Hub inventory
+        run: '"$RUNNER_TEMP/verify/bin/python" -B roles.py publisher check'
+  seal:
+    needs: verify
+    if: github.repository_id == '1519475274' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: test-publisher
+    outputs:
+      result: ${{ steps.seal.outputs.data }}
+    steps:
+      - name: Fetch only the exact reviewed workflow revision
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch -q --no-tags --depth=1 "https://github.com/GeRe87/cf-release-publisher.git" "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - id: seal
+        name: Sign reconstructed test payload in an isolated job
+        env:
+          CF_REQUEST: ${{ needs.verify.outputs.request }}
+          CF_TEST_SIGNING_KEY: ${{ secrets.CF_TEST_SIGNING_KEY }}
+        run: /usr/bin/python3 -I -B roles.py publisher sign
+  publish:
+    needs: seal
+    if: github.repository_id == '1519475274' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch only the exact reviewed workflow revision
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch -q --no-tags --depth=1 "https://github.com/GeRe87/cf-release-publisher.git" "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Publish only test evidence on the data branch
+        env:
+          CF_RESULT: ${{ needs.seal.outputs.result }}
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -I -B roles.py publisher publish
